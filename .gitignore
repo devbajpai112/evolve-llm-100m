@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & credentials (NEVER commit!)
+.env
+*.pem
+*.key
+*access_token*
+kaggle.json
+*token*.txt
+
+# Large model weights & datasets (upload weights to Hugging Face instead!)
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.npy
+*.npz
+*.parquet
+data/checkpoints/
+data/processed/
+data/memory_db/
+data/stem_raw_immutable/
+data/stem_working/
+data/stem_clean/
+data/stem_quarantine/
+data/stem_rejected/
+data/stem_splits/
+data/stem_registry/
+data/stem_logs/
+*.db
+*.db-wal
+*.db-shm

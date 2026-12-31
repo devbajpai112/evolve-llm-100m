@@ -1,0 +1,290 @@
+"""Clean web & Wikipedia scraper for Evolve-LLM using stdlib html.parser.
+
+Uses `requests` + Python's built-in `html.parser` with zero extra dependencies,
+and automatically takes advantage of `beautifulsoup4` if installed later.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from html.parser import HTMLParser
+from typing import Any, Iterable, Optional
+from urllib.parse import urlparse
+
+import requests
+
+try:
+    from bs4 import BeautifulSoup  # type: ignore
+
+    _HAS_BS4 = True
+except Exception:
+    BeautifulSoup = None
+    _HAS_BS4 = False
+
+_DEFAULT_HEADERS = {
+    "User-Agent": "EvolveLLM-SkillEngine/1.0 (+https://localhost; educational research bot)",
+    "Accept-Language": "en,hi;q=0.9",
+}
+
+_SKIP_TAGS = {
+    "script", "style", "noscript", "nav", "header", "footer",
+    "aside", "svg", "canvas", "form", "button", "iframe",
+}
+_BLOCK_TAGS = {"p", "div", "section", "article", "h1", "h2", "h3", "h4", "li", "br", "tr"}
+
+
+class _CleanTextHTMLParser(HTMLParser):
+    """Stdlib HTML parser that extracts page title and readable body text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in _SKIP_TAGS:
+            self._skip_depth += 1
+        elif t == "title":
+            self._in_title = True
+        elif self._skip_depth == 0 and t in _BLOCK_TAGS:
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t == "title":
+            self._in_title = False
+        elif self._skip_depth == 0 and t in _BLOCK_TAGS:
+            self.text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        else:
+            self.text_parts.append(data)
+
+    def get_title(self) -> str:
+        return " ".join(" ".join(self.title_parts).split()).strip()
+
+    def get_text(self) -> str:
+        raw = "".join(self.text_parts)
+        lines = [" ".join(line.split()) for line in raw.splitlines()]
+        non_empty = [line for line in lines if line]
+        return "\n".join(non_empty)
+
+
+def _extract_html(html: str) -> tuple[str, str]:
+    """Return `(title, clean_text)` from HTML using bs4 if installed, else stdlib."""
+    if _HAS_BS4 and BeautifulSoup is not None:
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(list(_SKIP_TAGS)):
+            tag.decompose()
+        title = soup.title.get_text(" ", strip=True) if soup.title else ""
+        text = soup.get_text("\n", strip=True)
+        lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+        return title, "\n".join(lines)
+
+    parser = _CleanTextHTMLParser()
+    parser.feed(html)
+    parser.close()
+    return parser.get_title(), parser.get_text()
+
+
+def chunk_text(
+    text: str,
+    min_chars: int = 180,
+    target_chars: int = 600,
+    max_chars: int = 800,
+) -> list[str]:
+    """Split text into clean ~400-800 char passages preserving paragraphs/sentences."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    paragraphs = [p.strip() for p in re.split(r"\n{1,}", cleaned) if p.strip()]
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    def _flush() -> None:
+        nonlocal current, current_len
+        if current:
+            merged = " ".join(current).strip()
+            if merged:
+                chunks.append(merged)
+        current = []
+        current_len = 0
+
+    for para in paragraphs:
+        # Break overly long paragraphs into sentences (handles English `.?!` and Hindi danda `।`)
+        if len(para) > max_chars:
+            sentences = re.split(r"(?<=[.!?।])\s+", para)
+        else:
+            sentences = [para]
+
+        for sent in sentences:
+            sent = sent.strip()
+            if not sent:
+                continue
+            if len(sent) > max_chars:
+                _flush()
+                for i in range(0, len(sent), target_chars):
+                    piece = sent[i : i + target_chars].strip()
+                    if piece:
+                        chunks.append(piece)
+                continue
+
+            if current_len + len(sent) + (1 if current else 0) > max_chars and current_len >= min_chars:
+                _flush()
+            current.append(sent)
+            current_len += len(sent) + (1 if len(current) > 1 else 0)
+            if current_len >= target_chars:
+                _flush()
+
+    _flush()
+
+    # Merge tiny trailing fragment into previous chunk if it fits reasonably
+    if len(chunks) >= 2 and len(chunks[-1]) < min_chars and len(chunks[-2]) + len(chunks[-1]) + 1 <= max_chars + 150:
+        tail = chunks.pop()
+        chunks[-1] = f"{chunks[-1]} {tail}"
+
+    return chunks
+
+
+class WebScraper:
+    """Fetches clean web pages and bilingual Wikipedia articles for skill learning."""
+
+    def __init__(self, timeout: float = 12.0, user_agent: Optional[str] = None) -> None:
+        self.timeout = float(timeout)
+        self.session = requests.Session()
+        headers = dict(_DEFAULT_HEADERS)
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        self.session.headers.update(headers)
+
+    @property
+    def parser_backend(self) -> str:
+        return "bs4" if _HAS_BS4 else "stdlib_html_parser"
+
+    def fetch_url(self, url: str, max_chars: int = 8000) -> dict[str, Any]:
+        """Fetch an HTTP/HTTPS page and return clean extracted text and title."""
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return {
+                "ok": False,
+                "url": url,
+                "title": "",
+                "text": "",
+                "error": f"Unsupported URL scheme: {parsed.scheme!r}",
+            }
+
+        try:
+            resp = self.session.get(url, timeout=self.timeout)
+            resp.raise_for_status()
+            resp.encoding = resp.encoding or resp.apparent_encoding or "utf-8"
+            title, text = _extract_html(resp.text)
+            return {
+                "ok": True,
+                "url": str(resp.url),
+                "title": title,
+                "text": text[:max_chars],
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "url": url,
+                "title": "",
+                "text": "",
+                "error": str(exc),
+            }
+
+    def search_wikipedia(self, topic: str, lang: str = "en", limit: int = 3) -> list[dict[str, Any]]:
+        """Query Wikipedia API (supports 'en', 'hi', etc.) for concise article extracts."""
+        query = (topic or "").strip()
+        if not query or limit <= 0:
+            return []
+
+        lang_code = re.sub(r"[^a-z]", "", lang.lower()) or "en"
+        endpoint = f"https://{lang_code}.wikipedia.org/w/api.php"
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": query,
+            "gsrlimit": int(limit),
+            "prop": "extracts|info",
+            "inprop": "url",
+            "explaintext": 1,
+            "exintro": 1,
+            "exchars": 2500,
+            "format": "json",
+            "utf8": 1,
+        }
+
+        try:
+            resp = self.session.get(endpoint, params=params, timeout=self.timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception:
+            return []
+
+        pages = payload.get("query", {}).get("pages", {})
+        results: list[dict[str, Any]] = []
+        for page in sorted(pages.values(), key=lambda p: p.get("index", 999)):
+            extract = (page.get("extract") or "").strip()
+            if not extract:
+                continue
+            results.append(
+                {
+                    "title": page.get("title", query),
+                    "url": page.get("fullurl", f"https://{lang_code}.wikipedia.org/wiki/{page.get('title', '').replace(' ', '_')}"),
+                    "lang": lang_code,
+                    "text": extract,
+                }
+            )
+        return results[:limit]
+
+    def learn_topic(
+        self,
+        topic: str,
+        vector_store: Any,
+        langs: Iterable[str] = ("en", "hi"),
+        limit_per_lang: int = 2,
+        reward: float = 0.85,
+        delay_sec: float = 0.25,
+    ) -> int:
+        """Scrape Wikipedia summaries for `topic`, chunk, and store in LocalVectorStore."""
+        added = 0
+        for lang in langs:
+            articles = self.search_wikipedia(topic, lang=lang, limit=limit_per_lang)
+            for art in articles:
+                chunks = chunk_text(art["text"], min_chars=180, target_chars=550, max_chars=800)
+                for idx, chunk in enumerate(chunks):
+                    prefixed = f"[{art['title']} ({lang})] {chunk}"
+                    vector_store.add(
+                        text=prefixed,
+                        role="fact",
+                        source="web_skill",
+                        reward=reward,
+                        tags=["web_skill", lang, topic.lower()],
+                        metadata={
+                            "topic": topic,
+                            "title": art["title"],
+                            "url": art["url"],
+                            "lang": lang,
+                            "chunk_index": idx,
+                        },
+                    )
+                    added += 1
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+        return added

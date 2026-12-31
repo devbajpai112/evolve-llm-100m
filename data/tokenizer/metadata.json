@@ -1,0 +1,34 @@
+{
+  "vocab_size": 16384,
+  "special_tokens": {
+    "<|pad|>": 0,
+    "<|bos|>": 1,
+    "<|eos|>": 2,
+    "<|unk|>": 3,
+    "<|system|>": 4,
+    "<|user|>": 5,
+    "<|assistant|>": 6,
+    "<|memory|>": 7,
+    "<|end|>": 8
+  },
+  "normalizer": "NFKC",
+  "pre_tokenizer": "ByteLevel(add_prefix_space=False)",
+  "fertility": {
+    "en": {
+      "tokens": 16,
+      "chars": 86,
+      "chars_per_tok": 5.38
+    },
+    "hi": {
+      "tokens": 53,
+      "chars": 81,
+      "chars_per_tok": 1.53
+    },
+    "hinglish": {
+      "tokens": 32,
+      "chars": 95,
+      "chars_per_tok": 2.97
+    }
+  },
+  "train_time_sec": 78.8
+}
