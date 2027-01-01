@@ -1,8 +1,13 @@
-# Evolve-LLM (~100M Self-Evolving Bilingual AI)
+# Evolve-LLM (`evolve-llm-100m`)
 
-Evolve-LLM ek **from-scratch, zero-extra-dependency** continual learning AI project hai jo Hindi (Devanagari), Hinglish, aur English mein baat kar sakta hai. Yeh sirf ek static Transformer nahi hai — iske saath persistent **multilingual vector memory**, **dynamic personality engine**, **autonomous Wikipedia skill learner**, **AST-safe Python tool sandbox**, aur **pure-PyTorch LoRA monthly retraining pipeline** built-in hai.
+**[Hindi / Hinglish README](README_HI.md)** · **[Hugging Face Weights](https://huggingface.co/dev126/evolve-llm-100m-v1)**
 
-> **Zero External Bloat:** `chromadb`, `faiss`, `bs4`, `peft`, ya `playwright` ki zaroorat nahi hai. Core system `torch`, `numpy`, `requests`, aur Python stdlib (`sqlite3`, `html.parser`, `ast`) par seedha Windows/Linux/Colab mein chalta hai.
+![License: MIT (Code)](https://img.shields.io/badge/Code%20License-MIT-blue.svg)
+![Weights: CC-BY-NC-SA-4.0](https://img.shields.io/badge/Weights-CC--BY--NC--SA--4.0-orange.svg)
+![Python: 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)
+![PyTorch: >=2.1.0](https://img.shields.io/badge/PyTorch-%3E%3D2.1.0-EE4C2C.svg)
+
+A **100.69M-parameter decoder-only Transformer** built from scratch in pure PyTorch and trained to **2B English/Hindi tokens** on free Kaggle `2× Tesla T4` GPUs, paired with a lightweight local agentic stack (persistent SQLite vector memory, live Wikipedia RAG, AST-validated Python tool sandbox, evolving personality engine, and pure-PyTorch LoRA retraining).
 
 ---
 
@@ -23,12 +28,24 @@ flowchart LR
     L --> G
 ```
 
-### 100M Parameter Model Spec (`evolve_100m`)
+### Base Pre-trained Model vs. Agentic Stack
+
+| Layer | What Is Actually Shipped |
+|---|---|
+| **Base Pre-trained Model** (`evolve_100m_base_2b.pt` on HF) | `100.69M` custom Transformer pre-trained on **2.0B EN/HI tokens** (`55%` FineWeb-Edu, `45%` Sangraha Hindi; `val_loss=2.2369`, PPL `~9.36`). **EN/HI only** — no Hinglish pre-training stream. |
+| **Stage-5 SFT Checkpoint** (`evolve_100m_sft5_best.pt` on HF) | Full fine-tuned checkpoint (not a LoRA adapter) trained on EN/HI/Hinglish/Python/Math/SciQ (`sft5_val_loss=1.1350`, Python `pass@1 = 5/5`, strict QA `3/16`, `CC-BY-NC-SA-4.0` research notice). |
+| **Agentic Stack** (this repo) | Zero-bloat local runtime: SQLite + NumPy 384d vector store, `PersonalityEngine`, SSRF-guarded EN/HI Wikipedia `WebScraper`, AST-validated `SafeToolExecutor`, `SelfReflectionGuardrail`, `AutoSkillUpdater`, `ContinualDatasetBuilder`, pure-PyTorch `MonthlyLoRATrainer`, CLI (`main.py`), and local web studio (`web_app.py`). |
+
+> **Honest Hinglish & Capability Note:** There is **no standalone Hinglish LoRA adapter** in `release_v1_100m/`. The **base pre-trained model** was trained strictly on English and Hindi streams and produces noisy output on Hinglish prompts until continued pre-training or SFT is applied.
+
+---
+
+## Model Spec (`evolve_100m`)
 
 | Hyperparameter | Value |
 |---|---|
-| Total Parameters | **~100.69M** (tied embeddings) |
-| Vocab Size | `16,384` (custom BPE) |
+| Total Parameters | **`100,685,568`** (~100.69M, tied embeddings) |
+| Vocab Size | `16,384` (custom ByteLevel BPE) |
 | Embedding Dim (`embed_dim`) | `768` |
 | Transformer Layers | `14` |
 | Attention Heads (`num_heads`) | `12` |
@@ -41,123 +58,132 @@ flowchart LR
 
 ---
 
+## 2B-Token Pre-training Results (Kaggle 2× Tesla T4, 15.6 GB VRAM)
+
+| Stage | Steps | Tokens | Wall-Clock Time | Batch / Compile | VRAM | Steady Throughput (MFU) | `val_loss` (PPL) |
+|---|---:|---:|---:|---|---:|---|---|
+| **Stage 1** (stopped at 10.5h cap) | `1–7,255` | `950,927,360` | `10.50h` (`37,814.2s`) | `micro_bs=4`, `grad_accum=16`, no compile | `5.6 GB` | `~26.3k–27.3k tok/s` (`~12.3%–12.6%`) | `4.0768` (step 250) → `2.3740` (step 7,250, PPL `~10.74`) |
+| **Stage 2** (completed target) | `7,255–15,259` | `2,000,027,648` total (`+1,049.1M`) | `8.39h` (`30,206.1s`) | `micro_bs=8`, `grad_accum=8`, `--compile`, `save_interval=250` | `6.6 GB` | `~36.6k–39.3k tok/s` (`~17.0%–18.3%`; peak `44,218 tok/s` / `20.5%` at step 11,550) | final best **`2.2369`** (step 15,259, PPL **`~9.36`**) |
+| **Combined** | **`15,259`** | **`2,000,027,648`** | **`~18.89h` (`68,020.3s`)** | effective global batch **`131,072` tok/step** | `6.6 GB` max | — | **`2.2369` (PPL `~9.36`)** |
+
+**Common run config:** `AMP=torch.float16` (`sm=7.x`), `lr=6e-4 → 6e-5` (cosine), `warmup_steps=400`, `weight_decay=0.1`, `en_ratio=0.55`, held-out `val.npy` (`1,004,048` tokens: `503,040` EN / `501,008` HI).
+
+---
+
 ## Folder Structure
 
 ```text
-evolve llm/
+evolve-llm-100m/
 ├── config.py                    # Central dataclasses (ModelConfig, TrainConfig, PathsConfig, etc.)
 ├── requirements.txt
-├── main.py                      # Interactive CLI chat with /learn, /search, /prune, /run, /retrain-data
+├── LICENSE                      # MIT (source code only; HF weights carry CC-BY-NC-SA-4.0)
+├── main.py                      # Interactive CLI chat (/learn, /search, /run, /prune, /retrain-data)
+├── web_app.py                   # Zero-dependency local web chat studio (SSE + Wiki RAG)
 ├── core_engine/
 │   ├── model.py                 # CustomLLM (GQA+RoPE+SwiGLU) + pure-PyTorch LoRA helpers
+│   ├── muon.py                  # Pure-PyTorch Muon + AdamW hybrid optimizer
 │   ├── tokenizer.py             # CustomBPETokenizer (EN + HI + Hinglish special tokens)
 │   ├── inference.py             # TextGenerator (KV-cache, top-k/top-p, streaming)
 │   └── guardrail.py             # SelfReflectionGuardrail (EN/HI safety & repetition check)
+├── data/
+│   ├── tokenizer/               # Active 16,384-vocab tokenizer.json + metadata.json
+│   └── checkpoints/             # hard_benchmark_report.json (.pt weights are gitignored)
 ├── memory_engine/
-│   ├── vector_store.py          # Zero-dep SQLite + NumPy multilingual cosine vector store
-│   ├── personality.py           # Persistent traits, ethics, user profile, prompt builder
-│   └── memory_pruning.py        # Garbage, stale low-reward, and near-duplicate pruning
-├── skill_engine/
-│   ├── web_scraper.py           # requests + stdlib html.parser Wikipedia/web scraper
-│   ├── tool_executor.py         # AST-validated safe Python sandbox with step/time limits
-│   └── auto_updater.py          # Scheduled/one-shot autonomous learning + pruning job
+│   ├── vector_store.py          # SQLite + NumPy 384d signed-hash vector store
+│   ├── personality.py           # Persistent traits, rules, user profile & prompt builder
+│   └── memory_pruning.py        # Garbage, stale low-reward & near-duplicate pruning
+├── release_v1_100m/             # HF Model Card (MODEL_CARD_HF.md), uploader & publish guide
 ├── retraining/
-│   ├── dataset_builder.py       # High-reward memory + 30% raw-text replay JSONL builder
+│   ├── dataset_builder.py       # 70% high-reward memory + 30% raw_text replay JSONL builder
 │   └── lora_trainer.py          # Pure-PyTorch monthly LoRA trainer & optional weight merge
-└── scripts/                     # Data collection, tokenizer training, and pretraining scripts
+├── scripts/
+│   ├── collect_data.py          # Seed bilingual Wikipedia + dialogue collector
+│   ├── train_tokenizer.py       # BPE tokenizer & uint16 shard builder
+│   ├── train_100m.py            # Local CPU/GPU pilot pre-training script
+│   ├── kaggle_train_100m.py     # Kaggle helper entry point
+│   ├── hard_benchmark.py        # PPL/BPB, QA, Python pass@1, RAG & guardrail benchmark
+│   └── verify_all.py            # End-to-end verification suite
+├── skill_engine/
+│   ├── web_scraper.py           # SSRF-guarded requests + stdlib html.parser Wikipedia scraper
+│   ├── tool_executor.py         # AST-validated safe Python sandbox with step/time limits
+│   └── auto_updater.py          # Scheduled / one-shot autonomous learning & pruning daemon
+└── web/
+    └── index.html               # Single-page local web UI
 ```
 
 ---
 
-## Quickstart Commands
+## Quickstart
 
 ### 1. Install Dependencies
+Core runtime uses `torch`, `numpy`, `requests`, `tokenizers`, and Python stdlib (`sqlite3`, `html.parser`, `ast`) — no `chromadb`, `faiss`, `bs4`, `peft`, or `playwright` required.
+
 ```bash
 pip install -r requirements.txt
+pip install requests tokenizers
 ```
+*(Note: `requirements.txt` currently omits `requests` and `tokenizers`, while listing `pydantic`, `PyYAML`, `safetensors`, and `regex` which are not imported by the core runtime. `scipy` is not used anywhere.)*
 
-### 2. Collect Data & Train Tokenizer
+### 2. Download Weights (Optional) or Run Pilot Training
+Pre-trained weights (`evolve_100m_base_2b.pt` and `evolve_100m_sft5_best.pt`) live on [Hugging Face](https://huggingface.co/dev126/evolve-llm-100m-v1). Place your chosen `.pt` file inside `data/checkpoints/` (auto-detected by `main.py` and `web_app.py`).
+
+To run a local pilot from scratch instead:
 ```bash
 python scripts/collect_data.py
 python scripts/train_tokenizer.py
+python scripts/train_100m.py --preset evolve_100m --max-steps 200
 ```
+*(Use `--preset tiny_10m` for a fast CPU smoke test. Default checkpoint output directory: `data/checkpoints/`.)*
 
-### 3. Train 100M Pilot Run (CPU/GPU smoke test)
-```bash
-python scripts/train_model.py --preset evolve_100m --max-steps 200
-```
-*(Fast check ke liye `--preset tiny_10m` bhi use kar sakte hain.)*
-
-### 4. Run Interactive Chat
+### 3. Interactive CLI & Web Studio
 ```bash
 python main.py --verbose
+# Or launch the local web studio:
+python web_app.py
 ```
-Chat ke andar useful slash commands:
-- `/learn Quantum computing` — English + Hindi Wikipedia scrape karke vector DB mein store karta hai
-- `/search quantum` — stored memories mein cosine similarity search
-- `/run math.sqrt(144) + 5` — safe Python sandbox mein calculation
-- `/prune` — garbage, stale aur duplicate memories clean karta hai
-- `/persona` — evolving personality sliders (`empathy`, `curiosity`, `technical_depth`, `humor`, `conciseness`, `hinglish_affinity`)
-- `/retrain-data` — monthly LoRA retraining JSONL banata hai (`data/retrain/monthly_dataset.jsonl`)
-- `/stats` — memory, model params aur DB size
+CLI slash commands: `/learn <topic>`, `/search <query>`, `/run <python>`, `/prune`, `/persona`, `/retrain-data`, `/stats`, `/memory`, `/quit`.
 
-### 5. Autonomous Night Skill Update
+### 4. Autonomous Topic Learner (`skill_engine.auto_updater`)
 ```bash
 python -m skill_engine.auto_updater --once
-# Custom topics:
+# Custom topics (real CLI flag: --topics):
 python -m skill_engine.auto_updater --once --topics "ISRO" "Machine learning" "Bhagavad Gita"
 ```
-Report `data/memory_db/learning_log.json` mein save hoti hai.
+Writes run summaries to `data/memory_db/learning_log.json`.
 
-### 6. Build Continual Dataset & Run Monthly LoRA Retraining
+### 5. Continual Dataset & Monthly LoRA Retraining
 ```bash
-# Step A: High-reward memories + web facts + 30% raw_text replay mix
 python -c "from retraining import ContinualDatasetBuilder; import json; print(json.dumps(ContinualDatasetBuilder().build(), indent=2))"
 
-# Step B: Train LoRA adapter only (low memory, fast even on CPU/T4!)
-python -m retraining.lora_trainer --epochs 1 --rank 8 --lr 1e-4 --max-steps 100 --merge
+python -m retraining.lora_trainer \
+  --checkpoint data/checkpoints/evolve_100m_best.pt \
+  --epochs 1 --rank 8 --lr 1e-4 --max-steps 100 --merge \
+  --adapter-out data/checkpoints/lora_adapter.pt \
+  --merged-out data/checkpoints/evolve_100m_retrained.pt
 ```
-Outputs:
-- Adapter: `checkpoints/lora_adapter.pt`
-- Merged checkpoint (when `--merge` is passed): `checkpoints/evolve_100m_retrained.pt`
+*(Note: Without `--adapter-out` / `--merged-out`, `retraining/lora_trainer.py` defaults to `checkpoints/lora_adapter.pt` and `checkpoints/evolve_100m_retrained.pt`; `main.py` checks `data/checkpoints/` first and falls back to `checkpoints/`.)*
 
 ---
 
-## Colab / Kaggle T4 GPU Full Pretraining Guide
+## Kaggle / T4 Pre-training Guide
 
-100.69M model ko CPU par test/pilot ke liye chalaya ja sakta hai, lekin **real coherent Hindi + English language learning** ke liye T4 (16 GB VRAM) GPU strongly recommended hai:
+Verified winning settings on **Kaggle 2× Tesla T4 (`sm_75`, 15.6 GB VRAM each)**:
 
-1. **Upload project & mount Google Drive** (Colab):
-   ```python
-   from google.colab import drive
-   drive.mount('/content/drive')
-   %cd /content/drive/MyDrive/evolve-llm
-   !pip install -q torch numpy scipy requests regex tqdm pydantic PyYAML safetensors
-   ```
-2. **Verify GPU:**
-   ```bash
-   nvidia-smi
-   ```
-3. **Collect larger bilingual corpus & train tokenizer** (aim for 100MB–1GB raw text in `data/raw_text/`).
-4. **Full Pretraining on T4 (16 GB):**
-   - Mixed precision (`use_amp=True`, fp16/bf16) aur gradient accumulation use karein:
-     - `batch_size=8` (ya `16`), `grad_accum_steps=8`, `seq_len=512`–`1024`
-     - `learning_rate=3e-4`, cosine decay to `3e-5`, `warmup_steps=500`
-     - Har `save_interval=500` steps par checkpoint Google Drive mein save karein taaki disconnect hone par resume ho sake.
-5. **Monthly Continual Retraining on Colab T4:**
-   ```bash
-   python -m retraining.lora_trainer \
-     --checkpoint data/checkpoints/evolve_100m_latest.pt \
-     --dataset data/retrain/monthly_dataset.jsonl \
-     --epochs 2 --rank 16 --batch-size 4 --seq-len 512 --lr 1e-4 --merge
-   ```
-6. **Download merged checkpoint & run locally:**
-   `checkpoints/evolve_100m_retrained.pt` ko local `data/checkpoints/` mein copy karein aur `python main.py` chalayein!
+- Launch with `torchrun --standalone --nproc_per_node=2` and **`--compile`**
+- Use **`fp16` only** (`torch.float16` + `GradScaler`, FP32 loss) — Tesla T4 (`sm_75`) lacks native `bf16` tensor cores, so software `bf16` hurts throughput sharply
+- `micro_bs=8`, `grad_accum=8`, `seq_len=1024` (effective global batch `131,072` tok/step, VRAM `6.6 GB`)
+- `lr=6e-4 → 6e-5` (cosine), `warmup_steps=400`, `weight_decay=0.1`, `save_interval=250` (or `500`)
 
 ---
 
-## Optional Upgrades (Not Required)
-Agar baad mein install karna chahein:
-- `pip install beautifulsoup4` — `WebScraper` automatically `bs4` use karega (warna built-in `html.parser`).
-- `pip install chromadb` / `faiss-cpu` — `memory_engine.vector_store.optional_backends_status()` automatically detect karega.
-- Custom embedding model pass karne ke liye: `LocalVectorStore(dim=384, embed_fn=your_fn)`.
+## Honest Limitations & Inference Notes
+
+- **Tokenizer Fertility (`vocab_size=16,384`, trained on `~104.9 MB` EN + `~104.9 MB` HI):**
+  - English: **`5.38 chars/tok`**
+  - Hindi: **`1.53 chars/tok`**
+  - Hinglish: **`2.97 chars/tok`**
+  - Hindi requires **~3.5× more tokens per character** than English, so a `0.55` EN/HI token ratio heavily favors English character volume.
+- **Decoding / Sampling:** On the base model, greedy decoding shows repetition. Use sampling: `temperature=0.7`, `top_p=0.9`, `repetition_penalty=1.15`.
+- **Hinglish Behavior:** Because the 2B base pre-training streams were EN/HI only, base-model Hinglish prompts produce noisy output until continued pre-training / SFT is applied.
+- **Stage 2 Shard-Resume Caveat:** Audit of the Kaggle pre-training script (`train_chinchilla_100m.py`, kept locally outside GitHub) verified that `stream_states` only increments `en_idx` / `hi_idx` **after an entire parquet shard finishes**, with no intra-shard row offset. Stage 2 correctly resumed model weights, optimizer state, scaler, `step=7,255`, `tokens_seen=950,927,360`, and the LR curve, **but restarted downloading and reading shard `0` (`000_00000.parquet`, `001_00000.parquet`, `data-0.parquet`, `data-1.parquet`) from `ep=0 idx=0` row 0**.
+- **License Separation:** Source code in this repository is **`MIT`** (`LICENSE`). Model weights hosted separately on Hugging Face are **`CC-BY-NC-SA-4.0`** (non-commercial research notice due to upstream Stage 4/5 SFT datasets).

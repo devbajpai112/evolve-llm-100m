@@ -6,11 +6,13 @@ and automatically takes advantage of `beautifulsoup4` if installed later.
 
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 import time
 from html.parser import HTMLParser
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -160,11 +162,46 @@ def chunk_text(
     return chunks
 
 
+def _is_public_http_url(url: str) -> tuple[bool, str | None]:
+    """Validate HTTP(S) URL and block loopback/private/link-local/reserved SSRF targets."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False, f"Unsupported URL scheme: {parsed.scheme!r}"
+    host = parsed.hostname
+    if not host:
+        return False, "Missing hostname in URL."
+    if host.lower() in {"localhost", "localhost.localdomain"} or host.lower().endswith(".local"):
+        return False, f"Blocked local host: {host!r}"
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return False, f"DNS resolution failed for {host!r}: {exc}"
+    if not infos:
+        return False, f"No IP addresses resolved for {host!r}"
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False, f"Invalid resolved IP: {ip_str!r}"
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return False, f"Blocked non-public IP address ({ip_str}) for host {host!r}"
+    return True, None
+
+
 class WebScraper:
     """Fetches clean web pages and bilingual Wikipedia articles for skill learning."""
 
-    def __init__(self, timeout: float = 12.0, user_agent: Optional[str] = None) -> None:
+    def __init__(self, timeout: float = 12.0, user_agent: Optional[str] = None, max_response_bytes: int = 2_000_000) -> None:
         self.timeout = float(timeout)
+        self.max_response_bytes = int(max_response_bytes)
         self.session = requests.Session()
         headers = dict(_DEFAULT_HEADERS)
         if user_agent:
@@ -175,34 +212,74 @@ class WebScraper:
     def parser_backend(self) -> str:
         return "bs4" if _HAS_BS4 else "stdlib_html_parser"
 
-    def fetch_url(self, url: str, max_chars: int = 8000) -> dict[str, Any]:
-        """Fetch an HTTP/HTTPS page and return clean extracted text and title."""
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
+    def fetch_url(self, url: str, max_chars: int = 8000, max_redirects: int = 5) -> dict[str, Any]:
+        """Fetch an HTTP/HTTPS page safely with SSRF checks, redirect validation, and size cap."""
+        current_url = url
+        try:
+            for _ in range(max_redirects + 1):
+                ok, err = _is_public_http_url(current_url)
+                if not ok:
+                    return {
+                        "ok": False,
+                        "url": current_url,
+                        "title": "",
+                        "text": "",
+                        "error": err,
+                    }
+
+                resp = self.session.get(current_url, timeout=self.timeout, allow_redirects=False, stream=True)
+                try:
+                    if resp.is_redirect and resp.headers.get("Location"):
+                        current_url = urljoin(current_url, resp.headers["Location"])
+                        continue
+                    resp.raise_for_status()
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if ctype and not any(t in ctype for t in ("text/", "application/xhtml", "application/xml")):
+                        return {
+                            "ok": False,
+                            "url": str(resp.url),
+                            "title": "",
+                            "text": "",
+                            "error": f"Unsupported Content-Type: {ctype!r}",
+                        }
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > self.max_response_bytes:
+                            return {
+                                "ok": False,
+                                "url": str(resp.url),
+                                "title": "",
+                                "text": "",
+                                "error": f"Response exceeded size cap ({self.max_response_bytes} bytes).",
+                            }
+                        chunks.append(chunk)
+                    raw_html = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+                    title, text = _extract_html(raw_html)
+                    return {
+                        "ok": True,
+                        "url": str(resp.url),
+                        "title": title,
+                        "text": text[:max_chars],
+                        "error": None,
+                    }
+                finally:
+                    resp.close()
+
             return {
                 "ok": False,
-                "url": url,
+                "url": current_url,
                 "title": "",
                 "text": "",
-                "error": f"Unsupported URL scheme: {parsed.scheme!r}",
-            }
-
-        try:
-            resp = self.session.get(url, timeout=self.timeout)
-            resp.raise_for_status()
-            resp.encoding = resp.encoding or resp.apparent_encoding or "utf-8"
-            title, text = _extract_html(resp.text)
-            return {
-                "ok": True,
-                "url": str(resp.url),
-                "title": title,
-                "text": text[:max_chars],
-                "error": None,
+                "error": f"Exceeded maximum redirects ({max_redirects}).",
             }
         except Exception as exc:
             return {
                 "ok": False,
-                "url": url,
+                "url": current_url,
                 "title": "",
                 "text": "",
                 "error": str(exc),

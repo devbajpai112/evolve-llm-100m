@@ -42,6 +42,19 @@ _BLOCKED_NAMES = {
     "pickle", "marshal", "tempfile",
 }
 
+_BLOCKED_ATTRS = frozenset({"format", "format_map"})
+
+
+def _safe_pow(base: Any, exp: Any, mod: Any = None) -> Any:
+    """Bounded pow() to prevent CPU/memory exhaustion via huge exponents."""
+    if isinstance(exp, (int, float)) and abs(exp) > 10000 and mod is None:
+        raise ValueError("Exponent magnitude exceeds safe limit (10000).")
+    if mod is None and isinstance(base, (int, float)) and isinstance(exp, (int, float)):
+        if abs(base) > 1e6 and abs(exp) > 20:
+            raise ValueError("Power result would exceed safe magnitude.")
+    return pow(base, exp) if mod is None else pow(base, exp, mod)
+
+
 _SAFE_BUILTINS: dict[str, Any] = {
     "abs": abs,
     "all": all,
@@ -59,7 +72,7 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "map": map,
     "max": max,
     "min": min,
-    "pow": pow,
+    "pow": _safe_pow,
     "print": print,
     "range": range,
     "reversed": reversed,
@@ -132,12 +145,29 @@ class _SafetyValidator(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if node.attr.startswith("_"):
             self.errors.append(f"Blocked dunder/private attribute: '.{node.attr}'")
+        elif node.attr in _BLOCKED_ATTRS:
+            self.errors.append(f"Blocked unsafe attribute: '.{node.attr}'")
         self.visit(node.value)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
-        if isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant):
-            if isinstance(node.right.value, (int, float)) and abs(node.right.value) > 10000:
-                self.errors.append("Exponent magnitude exceeds safe limit (10000).")
+        if isinstance(node.op, ast.Pow):
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)):
+                if abs(node.right.value) > 10000:
+                    self.errors.append("Exponent magnitude exceeds safe limit (10000).")
+            elif not isinstance(node.right, ast.Constant):
+                self.errors.append("Dynamic exponent in '**' is blocked for safety; use bounded pow().")
+        elif isinstance(node.op, ast.LShift):
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and node.right.value > 1024:
+                self.errors.append("Left shift exceeds safe limit (1024).")
+            elif not isinstance(node.right, ast.Constant):
+                self.errors.append("Dynamic left shift '<<' is blocked for safety.")
+        elif isinstance(node.op, ast.Mult):
+            if isinstance(node.left, (ast.Constant, ast.List, ast.Tuple)) and isinstance(node.right, ast.Constant):
+                if isinstance(node.left, ast.Constant) and isinstance(node.left.value, (str, bytes)) and isinstance(node.right.value, int) and node.right.value > 10000:
+                    self.errors.append("Sequence repetition exceeds safe limit (10000).")
+            if isinstance(node.right, (ast.List, ast.Tuple)) and isinstance(node.left, ast.Constant):
+                if isinstance(node.left.value, int) and node.left.value > 10000:
+                    self.errors.append("Sequence repetition exceeds safe limit (10000).")
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -207,7 +237,7 @@ class SafeToolExecutor:
 
         def _tracer(frame: Any, event: str, arg: Any) -> Any:
             nonlocal step_count
-            if event == "line":
+            if event in ("line", "call"):
                 step_count += 1
                 if step_count > self.max_steps:
                     raise _ExecutionLimitExceeded("Execution step limit exceeded.")
